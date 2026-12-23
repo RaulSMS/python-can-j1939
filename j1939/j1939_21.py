@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from collections import deque
 
 from .message_id import MessageId
 from .parameter_group_number import ParameterGroupNumber
@@ -8,6 +9,9 @@ from .parameter_group_number import ParameterGroupNumber
 logger = logging.getLogger(__name__)
 
 class J1939_21:
+    # Multi-packet messages that may wait for a busy connection, per connection
+    MAX_QUEUED_MESSAGES = 100
+
     class ConnectionMode:
         RTS = 16
         CTS = 17
@@ -45,7 +49,7 @@ class J1939_21:
         self._rcv_buffer = {}
         # Send buffers
         self._snd_buffer = {}
-        # send que
+        # Messages waiting until their connection is free: {buffer_hash: deque of _put_multi_msg arguments}
         self._snd_que = {}
 
         # List of ControllerApplication
@@ -178,16 +182,20 @@ class J1939_21:
             # known limitation: only one BAM can be sent in parallel to a destination node
             buffer_hash = self._buffer_hash(src_address, dest_address)
             with self._buffer_lock:
-                if buffer_hash in self._snd_buffer:
-                    # There is already a sequence active for this pair
-                    # put in que
-                    self._snd_que[buffer_hash] = {'buffer_hash': buffer_hash,
-                                          'pdu_specific': pdu_specific,
-                                          'priority': priority,
-                                          'src_address':src_address,
-                                          'pgn': pgn,
-                                          'data': data,
-                                          'dest_address': dest_address}
+                if buffer_hash in self._snd_buffer or buffer_hash in self._snd_que:
+                    # There is already a sequence active for this pair, or
+                    # older messages are waiting: queue up behind them
+                    waiting = self._snd_que.setdefault(buffer_hash, deque())
+                    if len(waiting) >= self.MAX_QUEUED_MESSAGES:
+                        logger.warning("send queue full for src 0x%02X dst 0x%02X, message with PGN %d rejected", src_address, dest_address, pgn.value)
+                        return False
+                    waiting.append({'buffer_hash': buffer_hash,
+                                    'pdu_specific': pdu_specific,
+                                    'priority': priority,
+                                    'src_address': src_address,
+                                    'pgn': pgn,
+                                    'data': data[:], # the caller may reuse its list
+                                    'dest_address': dest_address})
                     return True
             self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash, pdu_specific)
             self.__job_thread_wakeup()
@@ -195,16 +203,32 @@ class J1939_21:
         return True
 
 
+    def _start_queued_messages(self):
+        """Start the next waiting message of each connection that is free.
+
+        :return:
+            True if at least one message was started.
+        :rtype: bool
+        """
+        with self._buffer_lock:
+            ready = [(key, waiting[0]) for key, waiting in self._snd_que.items() if key not in self._snd_buffer]
+
+        for key, message in ready:
+            try:
+                self._put_multi_msg(**message)
+            finally:
+                # Only removed now, so that send_pgn() keeps queueing behind
+                # this message until its connection is marked as busy.
+                with self._buffer_lock:
+                    self._snd_que[key].popleft()
+                    if not self._snd_que[key]:
+                        del self._snd_que[key]
+        return bool(ready)
+
     def async_job_thread(self, now):
 
         next_wakeup = now + 5.0 # wakeup in 5 seconds
 
-
-        # get from que if buffer is empty
-        if not self._snd_buffer and self._snd_que:
-            key = next(iter(self._snd_que))
-            self._put_multi_msg(**self._snd_que.pop(key))
-        
         with self._buffer_lock:
             # check receive buffers for timeout
             for bufid in list(self._rcv_buffer):
@@ -304,6 +328,9 @@ class J1939_21:
                         else:
                             logger.critical("unknown SendBufferState %d", buf['state'])
                             del self._snd_buffer[bufid]
+
+        if self._start_queued_messages():
+            next_wakeup = now  # run again to schedule the started messages
 
         return next_wakeup
 
