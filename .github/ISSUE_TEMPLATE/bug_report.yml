@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: A minimal script is ideal. Mention the PGNs and addresses involved.
+    validations:
+      required: true
+  - type: dropdown
+    id: data-link-layer
+    attributes:
+      label: Data link layer
+      options:
+        - J1939-21
+        - J1939-22 (J1939-FD)
+        - Both
+        - Not sure / not relevant
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: python-can-j1939 version
+      description: Output of `python -c "import j1939; print(j1939.__version__)"`, or the commit if installed from git.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      value: |
+        - OS:
+        - Python version:
+        - python-can version:
+        - CAN interface / hardware:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or CAN trace
+      description: Traceback, debug log or CAN trace. Remove anything confidential first. This is formatted as code automatically.
+      render: text
