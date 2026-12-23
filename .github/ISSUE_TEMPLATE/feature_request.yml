@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest new functionality or an improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what prevents it today?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like. Example code or an expected CAN message sequence helps.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: input
+    id: reference
+    attributes:
+      label: Standard reference
+      description: The relevant SAE J1939 document and section, if any. Please do not paste copyrighted text.

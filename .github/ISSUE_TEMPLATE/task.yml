@@ -1,0 +1,17 @@
+name: Task / refactor
+description: Maintenance, documentation or structural changes
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: What needs to change, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Definition of done
+      placeholder: "- [ ] ..."
+    validations:
+      required: true
