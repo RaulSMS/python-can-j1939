@@ -42,7 +42,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # TODO: re-enable macos-latest once GitHub's macOS runner capacity recovers.
+        # Temporarily disabled: the jobs stay queued without getting a runner and are
+        # then cancelled. When re-enabling, also restore the required status check
+        # "test (macos-latest, 3.13)" in the master branch protection.
+        os: [ubuntu-latest, windows-latest]
         python-version: ['3.10', '3.11', '3.12', '3.13']
 
     steps:
