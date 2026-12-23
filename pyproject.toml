@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools>=77", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -52,8 +52,9 @@ Homepage = "https://github.com/RaulSMS/python-can-j1939"
 "Bug Tracker" = "https://github.com/RaulSMS/python-can-j1939/issues"
 Documentation = "https://python-can-j1939.readthedocs.io/en/latest/"
 
-[tool.setuptools.dynamic]
-version = { attr = "j1939.version.__version__" }
+[tool.setuptools_scm]
+# The version comes from the latest git tag, see "Release Process" in CONTRIBUTING.md
+version_file = "j1939/_version.py"
 
 [tool.setuptools.packages.find]
 exclude = ["docs*", "examples*", "test*"]
