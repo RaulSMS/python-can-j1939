@@ -7,7 +7,12 @@ logging.getLogger('j1939').setLevel(logging.DEBUG)
 logging.getLogger('can').setLevel(logging.DEBUG)
 
 def on_message(msg: j1939.J1939Message):
-    """Receive incoming messages from the bus"""
+    """Receive incoming messages from the bus
+
+    :param j1939.J1939Message msg:
+        The received message, with the attributes ``priority``, ``pgn``,
+        ``source_address``, ``timestamp``, ``data`` and ``dest_address``
+    """
     print(f"PGN {hex(msg.pgn)} to {hex(msg.dest_address)} length {len(msg.data)}")
 
 def main():

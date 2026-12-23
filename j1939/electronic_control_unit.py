@@ -332,10 +332,17 @@ class ElectronicControlUnit:
         ``J1939Message`` calling convention rather than the legacy
         ``(priority, pgn, sa, timestamp, data)`` positional arguments.
 
-        A callback is treated as new-style if it accepts exactly one
-        positional parameter (besides ``self`` for bound methods), or if its
-        signature cannot be inspected (e.g. some C-implemented callables) —
-        in which case it falls back to the legacy calling convention.
+        A callback is new-style only if it declares exactly one positional
+        parameter (not counting ``self`` of bound methods) and no ``*args``.
+        Everything else is legacy, including callables whose signature cannot
+        be inspected (e.g. some C-implemented ones).
+
+        :param callback:
+            The subscriber callback to inspect.
+        :return:
+            True if the callback takes a single ``J1939Message`` (new style),
+            False if it takes the legacy 5 positional arguments.
+        :rtype: bool
         """
         try:
             sig = inspect.signature(callback)
