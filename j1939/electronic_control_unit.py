@@ -527,6 +527,7 @@ class ElectronicControlUnit:
         data,
         time_limit=0,
         frame_format=FrameFormat.FEFF,
+        dest_address=None,
     ):
         """send a pgn
         :param int data_page: data page
@@ -538,6 +539,11 @@ class ElectronicControlUnit:
         :param time_limit: option j1939-22 multi-pg: specify a time limit in s (e.g. 0.1 == 100ms),
         after this time, the multi-pg will be sent. several pgs can thus be combined in one multi-pg.
         0 or no time-limit means immediate sending.
+        :param int dest_address: destination for a PDU2 PGN (PF 240..255) that needs the
+        transport protocol. It is then sent to this address with RTS/CTS instead of being
+        broadcast with BAM. Messages short enough to be sent without the transport protocol
+        are still broadcast, because a PDU2 frame has no destination. PDU1 PGNs contain the
+        destination in pdu_specific, so it is not needed there.
         """
         return self.j1939_dll.send_pgn(
             data_page,
@@ -548,6 +554,7 @@ class ElectronicControlUnit:
             data,
             time_limit,
             frame_format,
+            dest_address=dest_address,
         )
 
     def send_message(self, can_id, extended_id, data, fd_format=False):
