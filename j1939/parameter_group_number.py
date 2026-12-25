@@ -131,6 +131,32 @@ class ParameterGroupNumber:
         self.pdu_format = (mid.parameter_group_number >> 8) & 0xFF
         self.pdu_specific = mid.parameter_group_number & 0xFF
 
+    def transport_destination(self, dest_address=None):
+        """Determine the destination of a transport protocol session for this PGN.
+
+        :param int dest_address:
+            Destination requested by the caller, or None to derive it from the PGN.
+        :return:
+            Address.GLOBAL if the message has to be broadcast (BAM), otherwise
+            the address of the node to open an RTS/CTS session with.
+        :rtype: int
+        :raises ValueError:
+            If ``dest_address`` is not a valid destination, or contradicts the
+            destination a PDU1 PGN already contains.
+        """
+        if dest_address is None:
+            return self.pdu_specific if self.is_pdu1_format else self.Address.GLOBAL
+        if not 0 <= dest_address <= 255 or dest_address == self.Address.NULL:
+            raise ValueError(
+                f"Invalid destination address '{dest_address}': must be in the range 0..253, or 255 (GLOBAL)"
+            )
+        if self.is_pdu1_format and dest_address != self.pdu_specific:
+            raise ValueError(
+                f"dest_address '{dest_address}' contradicts pdu_specific '{self.pdu_specific}', "
+                "which is the destination address of a PDU1 message"
+            )
+        return dest_address
+
     @property
     def value(self):
         """Returns the value of the PGN"""

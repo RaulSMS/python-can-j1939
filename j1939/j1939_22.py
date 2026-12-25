@@ -199,8 +199,10 @@ class J1939_22:
     def __put_rts_cts_session(self, session):
         self.__rts_cts_session_list[session] = True
 
-    def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format, tos=2, trailer_format=0):
+    def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format, tos=2, trailer_format=0, dest_address=None):
         pgn = ParameterGroupNumber(data_page, pdu_format, pdu_specific)
+        # GLOBAL is sent with BAM, everything else with RTS/CTS
+        dest_address = pgn.transport_destination(dest_address)
         data_length = len(data)
 
         if data_length <= self.DataLength.TP:
@@ -251,16 +253,12 @@ class J1939_22:
                             # get next buffer
                             session += 1
         else:
-            # if the PF is between 0 and 239, the message is destination dependent when pdu_specific != 255
-            # if the PF is between 240 and 255, the message can only be broadcast
-            if (pdu_specific == ParameterGroupNumber.Address.GLOBAL) or ParameterGroupNumber(0, pdu_format, pdu_specific).is_pdu2_format:
-                dest_address = ParameterGroupNumber.Address.GLOBAL
+            if dest_address == ParameterGroupNumber.Address.GLOBAL:
                 session_num = self.__get_bam_session()
                 if session_num is None:
                     #print('bam session not available')
                     return False
             else:
-                dest_address = pdu_specific
                 session_num = self.__get_rts_cts_session()
                 if session_num is None:
                     #print('rts/cts session not available')
@@ -280,7 +278,6 @@ class J1939_22:
             chunk_size = self.DataLength.TP
             data_list = [list(data[i:i + chunk_size]) for i in range(0, data_length, chunk_size)]
 
-            # if the PF is between 240 and 255, the message can only be broadcast
             if dest_address == ParameterGroupNumber.Address.GLOBAL:
 
                 # send BAM
@@ -303,7 +300,8 @@ class J1939_22:
                         }
             else:
                 # send RTS/CTS
-                pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
+                if pgn.is_pdu1_format:
+                    pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
                 # init new buffer for this connection
                 with self._buffer_lock:
                     self._snd_buffer[buffer_hash] = {
@@ -316,11 +314,11 @@ class J1939_22:
                             'state': self.SendBufferState.WAITING_CTS,
                             'deadline': time.monotonic() + self.Timeout.T3,
                             'src_address' : src_address,
-                            'dest_address' : pdu_specific,
+                            'dest_address' : dest_address,
                             'next_packet_to_send' : 0,
                             'next_wait_on_cts': 0,
                         }
-                self.__send_tp_rts(priority, src_address, pdu_specific, session_num, pgn.value, message_size, num_segments, min(self._max_cmdt_packets, num_segments))
+                self.__send_tp_rts(priority, src_address, dest_address, session_num, pgn.value, message_size, num_segments, min(self._max_cmdt_packets, num_segments))
 
             self.__job_thread_wakeup()
 

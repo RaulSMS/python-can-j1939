@@ -245,6 +245,9 @@ def ca_timer_callback2(cookie):
     # sending multipacket message with TP-CMDT, destination address is 0x05
     ca.send_pgn(0, 0xD0, 0x05, 6, data)
 
+    # sending multipacket PDU2 message with TP-CMDT instead of TP-BAM, destination address is 0x05
+    ca.send_pgn(0, 0xFF, 0x02, 6, data, dest_address=0x05)
+
     # returning true keeps the timer event active
     return True
 
