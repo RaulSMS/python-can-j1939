@@ -81,11 +81,13 @@ If you are a contributor and believe a new version should be published (e.g., af
 
 ### Maintainer Deployment Sequence (For Reference)
 Only RaulSMS has permission to publish releases to PyPI. The steps are:
-1. Update the version string inside j1939/version.py on the master branch.
-2. Push a semantic version tag matching the v* pattern:
+1. Check that CI passed for the commit on master you want to release. The publish workflow does not run the tests again.
+2. Push a semantic version tag matching the v* pattern on that commit:
    git tag v2.1.0
    git push origin v2.1.0
-3. The CI/CD system will automatically catch the tag push, execute all tests, generate a GitHub Release with an automated changelog, and securely upload the package distributions to PyPI.
+3. The CI/CD system will automatically catch the tag push, generate a GitHub Release with an automated changelog, and securely upload the package distributions to PyPI.
+
+The package version is derived from the tag by [setuptools-scm](https://setuptools-scm.readthedocs.io/), so there is no version string to update. Commits after a tag get a development version such as `2.1.1.dev3+g1a2b3c4`. If your clone has no tags (e.g. a fork), run `git fetch --tags https://github.com/RaulSMS/python-can-j1939.git` before installing to get a meaningful version.
 
 ## Architecture overview
 
