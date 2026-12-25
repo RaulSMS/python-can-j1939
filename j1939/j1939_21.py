@@ -108,7 +108,7 @@ class J1939_21:
         """
         return ((src_address & 0xFF) << 8) | (dest_address & 0xFF)
 
-    def _put_multi_msg(self, data, dest_address, src_address,priority, pgn, buffer_hash,pdu_specific):
+    def _put_multi_msg(self, data, dest_address, src_address, priority, pgn, buffer_hash):
         message_size = len(data)
         num_packets = (
             int(message_size / 7)
@@ -116,7 +116,6 @@ class J1939_21:
             else int(message_size / 7) + 1
         )
 
-        # if the PF is between 240 and 255, the message can only be broadcast
         if dest_address == ParameterGroupNumber.Address.GLOBAL:
             # send BAM
             self.__send_tp_bam(
@@ -138,10 +137,11 @@ class J1939_21:
                 }
         else:
             # send RTS/CTS
-            pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
+            if pgn.is_pdu1_format:
+                pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
             self.__send_tp_rts(
                     src_address,
-                    pdu_specific,
+                    dest_address,
                     priority,
                     pgn.value,
                     message_size,
@@ -159,25 +159,20 @@ class J1939_21:
                     "state": self.SendBufferState.WAITING_CTS,
                     "deadline": time.monotonic() + self.Timeout.T3,
                     "src_address": src_address,
-                    "dest_address": pdu_specific,
+                    "dest_address": dest_address,
                     "next_packet_to_send": 0,
                     "next_wait_on_cts": 0,
                 }
 
-    def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format):
+    def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format, dest_address=None):
         pgn = ParameterGroupNumber(data_page, pdu_format, pdu_specific)
+        # GLOBAL is sent with BAM, everything else with RTS/CTS
+        dest_address = pgn.transport_destination(dest_address)
         if len(data) <= 8:
             # send normal message
             mid = MessageId(priority=priority, parameter_group_number=pgn.value, source_address=src_address)
             self.__send_message(mid.can_id, True, data)
         else:
-            # if the PF is between 0 and 239, the message is destination dependent when pdu_specific != 255
-            # if the PF is between 240 and 255, the message can only be broadcast
-            if (pdu_specific == ParameterGroupNumber.Address.GLOBAL) or ParameterGroupNumber(0, pdu_format, pdu_specific).is_pdu2_format:
-                dest_address = ParameterGroupNumber.Address.GLOBAL
-            else:
-                dest_address = pdu_specific
-
             # init sequence
             # known limitation: only one BAM can be sent in parallel to a destination node
             buffer_hash = self._buffer_hash(src_address, dest_address)
@@ -190,14 +185,13 @@ class J1939_21:
                         logger.warning("send queue full for src 0x%02X dst 0x%02X, message with PGN %d rejected", src_address, dest_address, pgn.value)
                         return False
                     waiting.append({'buffer_hash': buffer_hash,
-                                    'pdu_specific': pdu_specific,
                                     'priority': priority,
                                     'src_address': src_address,
                                     'pgn': pgn,
                                     'data': data[:], # the caller may reuse its list
                                     'dest_address': dest_address})
                     return True
-            self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash, pdu_specific)
+            self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash)
             self.__job_thread_wakeup()
 
         return True
