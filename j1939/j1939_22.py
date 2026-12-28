@@ -223,7 +223,7 @@ class J1939_22:
                     return False
 
             # create header dict
-            cpg = {'priority': (priority & 0x7), 'tos': (tos & 0x7), 'tf': (trailer_format & 0x7), 'cpgn': (cpgn & 0x3FFFF), 'data_length': data_length, 'data': data.copy()}
+            cpg = {'priority': (priority & 0x7), 'tos': (tos & 0x7), 'tf': (trailer_format & 0x7), 'cpgn': (cpgn & 0x3FFFF), 'data_length': data_length, 'data': list(data)}
 
             # send immediately
             if time_limit == 0:
@@ -473,6 +473,7 @@ class J1939_22:
                             self.__put_bam_session(buf['session'])
                         elif buf['state'] == self.SendBufferState.TRANSMISSION_FINISHED:
                             del self._snd_buffer[bufid]
+                            self.__put_rts_cts_session(buf['session'])
                         else:
                             logger.critical('unknown SendBufferState %d', buf['state'])
                             del self._snd_buffer[bufid]
@@ -546,8 +547,9 @@ class J1939_22:
                     return
                 if num_segments == 0:
                     # SAE J1939/22
-                    # receiver requests a pause
-                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.Th
+                    # receiver requests a pause: it repeats the hold every Th,
+                    # and the originator waits up to T4 for the next CTS
+                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T4
                     self.__job_thread_wakeup()
                     return
 
@@ -636,6 +638,7 @@ class J1939_22:
                     # cancel transmission
                     self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                     self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
+                    self.__job_thread_wakeup()
                 # TODO: any more abort responses?
             else:
                 raise RuntimeError('Received TP.CM with unknown control_byte %d', control_byte)
