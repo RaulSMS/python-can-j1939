@@ -202,6 +202,19 @@ class J1939_21:
         return True
 
 
+    def drop_sessions(self, address):
+        """Forget every session and queued message in which ``address`` is the local end.
+
+        Nothing is sent, because the address is no longer ours to send from.
+
+        :param int address:
+            The source address that was released.
+        """
+        with self._buffer_lock:
+            self._snd_buffer = {key: buf for key, buf in self._snd_buffer.items() if buf['src_address'] != address}
+            self._rcv_buffer = {key: buf for key, buf in self._rcv_buffer.items() if buf['dest_address'] != address}
+            self._snd_que = {key: waiting for key, waiting in self._snd_que.items() if waiting[0]['src_address'] != address}
+
     def _start_queued_messages(self):
         """Start the next waiting message of each connection that is free.
 

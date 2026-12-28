@@ -326,6 +326,28 @@ class J1939_22:
 
         return True
 
+    def drop_sessions(self, address):
+        """Forget every session and waiting Multi-PG in which ``address`` is the local end.
+
+        Nothing is sent, because the address is no longer ours to send from.
+
+        :param int address:
+            The source address that was released.
+        """
+        with self._buffer_lock:
+            for bufid, buf in list(self._snd_buffer.items()):
+                if buf['src_address'] == address:
+                    del self._snd_buffer[bufid]
+                    if buf['dest_address'] == ParameterGroupNumber.Address.GLOBAL:
+                        self.__put_bam_session(buf['session'])
+                    else:
+                        self.__put_rts_cts_session(buf['session'])
+            self._rcv_buffer = {key: buf for key, buf in self._rcv_buffer.items() if buf['dest_address'] != address}
+            self._multi_pg_snd_buffer = {
+                key: buf for key, buf in self._multi_pg_snd_buffer.items()
+                if self._buffer_unhash_mpg(key)[2] != address
+            }
+
     def __send_multi_pg(self, frame_format, cpg_list, src_address, dst_address):
         # deadline reached
         priority = 7
