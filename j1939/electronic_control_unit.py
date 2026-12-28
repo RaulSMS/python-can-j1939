@@ -12,6 +12,7 @@ import can
 from can import Listener
 
 from .controller_application import ControllerApplication
+from .iso11783_etp import ISO11783_ETP
 from .j1939_21 import J1939_21
 from .j1939_22 import J1939_22
 from .message import J1939Message
@@ -33,6 +34,7 @@ class ElectronicControlUnit:
         send_message=None,
         bus: can.BusABC | None = None,
         dispatch_queue_size: int = 1000,
+        max_etp_cmdt_packets: int = ISO11783_ETP.DEFAULT_MAX_CTS_PACKETS,
     ):
         """
         :param data_link_layer:
@@ -53,6 +55,9 @@ class ElectronicControlUnit:
             thread. If the queue is full when a new frame arrives the frame is
             dropped and a warning is logged (suppressed until the queue drains).
             Defaults to 1000.
+        :param int max_etp_cmdt_packets:
+            Number of packets to request per CTS when receiving with the ISO 11783-3
+            Extended Transport Protocol, 1-255 ('j1939-21' only). Defaults to 16.
         """
         if send_message:
             self.send_message = send_message
@@ -68,6 +73,8 @@ class ElectronicControlUnit:
 
         if max_cmdt_packets > 0xFF:
             raise ValueError("max number of segments that can be sent is 0xFF")
+        if not 1 <= max_etp_cmdt_packets <= 0xFF:
+            raise ValueError("max number of ETP packets per CTS must be in the range 1..0xFF")
 
         # set data link layer
         if data_link_layer == "j1939-21":
@@ -79,6 +86,7 @@ class ElectronicControlUnit:
                 minimum_tp_rts_cts_dt_interval,
                 minimum_tp_bam_dt_interval,
                 self._is_message_acceptable,
+                max_etp_cmdt_packets,
             )
         elif data_link_layer == "j1939-22":
             self.j1939_dll = J1939_22(
@@ -556,6 +564,23 @@ class ElectronicControlUnit:
             frame_format,
             dest_address=dest_address,
         )
+
+    def has_send_session(self, src_address, dest_address):
+        """Whether a multi-packet message is still being sent.
+
+        :meth:`send_pgn` returns as soon as a multi-packet message is started or
+        queued. This tells when it has ended, whether by the receiver's
+        acknowledgement, an abort or a timeout, so that a caller can wait for
+        one message before it hands over the next.
+
+        :param int src_address: address of the transmitter
+        :param int dest_address: address of the receiver, 255 (GLOBAL) for a broadcast
+        :return:
+            True while a multi-packet message from ``src_address`` to
+            ``dest_address`` is being sent or waits in the send queue.
+        :rtype: bool
+        """
+        return self.j1939_dll.has_send_session(src_address, dest_address)
 
     def send_message(self, can_id, extended_id, data, fd_format=False):
         """Send a raw CAN message to the bus.

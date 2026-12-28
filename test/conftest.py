@@ -17,6 +17,7 @@ def feeder():
             f.stop()
         except Exception:
             pass
+    f.check()
 
 
 @pytest.fixture(autouse=True)
