@@ -100,6 +100,8 @@ class J1939_22:
 
         # Lock protecting _rcv_buffer, _snd_buffer, and _multi_pg_snd_buffer — accessed from
         # both the Notifier thread (notify/process_tp_*) and the protocol job thread (async_job_thread).
+        # Subscribers and CAs are called without it: they may send, or wait for
+        # a thread that does.
         self._buffer_lock = threading.Lock()
 
         self.__job_thread_wakeup = job_thread_wakeup
@@ -505,6 +507,8 @@ class J1939_22:
         message_size  = (data[1]  & 0xFF) | ((data[2]  & 0xFF) << 8) | ((data[3] & 0xFF)  << 16)
         segment_num   = (data[4]  & 0xFF) | ((data[5]  & 0xFF) << 8) | ((data[6] & 0xFF)  << 16)
         pgn           = (data[9] & 0xFF)  | ((data[10] & 0xFF) << 8) | ((data[11] & 0xFF) << 16)
+        message = None
+        send_acknowledged = False
 
         with self._buffer_lock:
             if control_byte == self.TpControlType.RTS:
@@ -577,21 +581,14 @@ class J1939_22:
                 if buffer_hash not in self._rcv_buffer:
                     self.__put_rts_cts_session(session_num)
                     return
-                pgn = self._rcv_buffer[buffer_hash]['pgn']
-                if (self._rcv_buffer[buffer_hash]['message_size'] == message_size) and (self._rcv_buffer[buffer_hash]['num_segments'] == segment_num):
-                    if pgn == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
-                        # route Commanded Address (J1939-81) to the registered CAs
-                        # and consume it (do not forward to generic subscribers,
-                        # consistent with ADDRESSCLAIM/REQUEST handling in notify())
-                        for ca in self._cas_snapshot():
-                            ca._process_commanded_address(src_address, self._rcv_buffer[buffer_hash]['data'], timestamp)
-                    else:
-                        self.__notify_subscribers(mid.priority, pgn, src_address, dest_address, timestamp, self._rcv_buffer[buffer_hash]['data'])
+                buf = self._rcv_buffer.pop(buffer_hash)
+                pgn = buf['pgn']
+                if (buf['message_size'] == message_size) and (buf['num_segments'] == segment_num):
+                    message = buf
                     if dest_address != ParameterGroupNumber.Address.GLOBAL:
                         self.__send_tp_eom_ack(dest_address, src_address, session_num, message_size, segment_num, pgn)
                 else:
                     self.__send_tp_abort(dest_address, src_address, session_num, self.ConnectionAbortReason.RESOURCES, pgn)
-                del self._rcv_buffer[buffer_hash]
                 self.__put_rts_cts_session(session_num)
 
             elif control_byte == self.TpControlType.EOM_ACK:
@@ -600,9 +597,7 @@ class J1939_22:
                     self.__send_tp_abort(dest_address, src_address, session_num, self.ConnectionAbortReason.RESOURCES, pgn)
                     self.__put_rts_cts_session(session_num)
                     return
-                # TODO: should we inform the application about the successful transmission?
-                # Notify subscribers here to be used for the memory access server to know when to send operation complete
-                self.__notify_subscribers(mid.priority, pgn, mid.source_address, dest_address, timestamp, data)
+                send_acknowledged = True
                 self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.EOM_ACK_RECEIVED
                 self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() # wake up immediately
                 self.__job_thread_wakeup()
@@ -642,6 +637,20 @@ class J1939_22:
                 # TODO: any more abort responses?
             else:
                 raise RuntimeError('Received TP.CM with unknown control_byte %d', control_byte)
+
+        if send_acknowledged:
+            # TODO: should we inform the application about the successful transmission?
+            # Notify subscribers here to be used for the memory access server to know when to send operation complete
+            self.__notify_subscribers(mid.priority, pgn, src_address, dest_address, timestamp, data)
+        elif message is not None:
+            if pgn == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
+                # route Commanded Address (J1939-81) to the registered CAs
+                # and consume it (do not forward to generic subscribers,
+                # consistent with ADDRESSCLAIM/REQUEST handling in notify())
+                for ca in self._cas_snapshot():
+                    ca._process_commanded_address(src_address, message['data'], timestamp)
+            else:
+                self.__notify_subscribers(mid.priority, pgn, src_address, dest_address, timestamp, message['data'])
 
     def _process_tp_dt(self, mid, dest_address, data, timestamp):
 
