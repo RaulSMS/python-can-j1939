@@ -281,6 +281,8 @@ class ControllerApplication:
                 logger.info("We have to release our address '%d' because the contenders name is less than ours", src_address)
                 # TODO: are there any state variables we have to care about?
                 self._device_address = j1939.ParameterGroupNumber.Address.NULL
+                # transport sessions cannot continue: the address is the contender's now
+                self._ecu_ref.j1939_dll.drop_sessions(src_address)
                 # TODO: maybe we should call an overloadable function here
                 if not self._name.arbitrary_address_capable:
                     # bad luck
@@ -388,6 +390,7 @@ class ControllerApplication:
                 logger.warning("Ignoring address claim because the CA is not associated with an ECU")
                 return False
 
+            released_address = self._device_address if self._device_address_state == ControllerApplication.State.NORMAL else None
             self._send_address_claimed(new_address)
             self._device_address_preferred = new_address
             self._device_address_announced = new_address
@@ -400,6 +403,8 @@ class ControllerApplication:
                 self._device_address = new_address
                 self._device_address_state = ControllerApplication.State.NORMAL
                 ecu = None
+            if released_address is not None and released_address != new_address:
+                self._ecu.j1939_dll.drop_sessions(released_address)
 
         # Re-arm the veto timeout outside the lifecycle lock so this path
         # cannot invert the CA and ECU timer locks.
