@@ -213,6 +213,16 @@ class ControllerApplication:
         if ecu is not None:
             ecu.remove_timer(self._process_claim_async)
 
+    def _claim_waits_for_veto(self, address):
+        """Whether a claim of ``address`` must stand for the veto time before the address is used.
+
+        J1939-81 lets only a fixed-address CA, one whose NAME is not arbitrary
+        address capable, use an address in 0..127 or 248..253 at once.
+        """
+        if self._name.arbitrary_address_capable:
+            return True
+        return 128 <= address <= 247
+
     def _process_claim_async(self, cookie):
         with self._lifecycle_lock:
             if not self._ecu or not self.started:
@@ -223,11 +233,10 @@ class ControllerApplication:
                 if self._device_address_preferred is not None:
                     self._device_address_announced = self._device_address_preferred
                     self._send_address_claimed(self._device_address_announced)
-                    if self._device_address_announced > 127 and self._device_address_announced < 248:
+                    if self._claim_waits_for_veto(self._device_address_announced):
                         self._device_address_state = ControllerApplication.State.WAIT_VETO
                         time_to_sleep = ControllerApplication.ClaimTimeout.VETO
                     else:
-                        # addresses from 0..127 and 248..253 should start immediately
                         self._device_address = self._device_address_announced
                         self._device_address_state = ControllerApplication.State.NORMAL
             elif self._device_address_state == ControllerApplication.State.WAIT_VETO:
@@ -348,9 +357,9 @@ class ControllerApplication:
     def change_address(self, new_address):
         """Change this CA's source address using the J1939 claim procedure.
 
-        The CA object and its subscriptions remain in place. Addresses in the
-        128..247 range enter the veto procedure when the CA is started; all
-        other valid addresses become active immediately.
+        The CA object and its subscriptions remain in place. When the CA is
+        started, the address becomes active after the veto time; only a
+        fixed-address CA uses one in 0..127 or 248..253 at once.
 
         :param int new_address:
             A claimable source address in the range 0..253. NULL (254) and
@@ -365,10 +374,10 @@ class ControllerApplication:
         """Initiate the J1939-81 address-claim procedure at the given address.
 
         Reuses the existing claim state machine: an Address Claimed message is
-        transmitted immediately at the new source address. Addresses in the
-        128..247 range enter WAIT_VETO (resolved to NORMAL by the
-        :meth:`_process_claim_async` timer, contention by
-        :meth:`_process_addressclaim`); all other addresses claim immediately.
+        transmitted immediately at the new source address. If the claim has to
+        wait (see :meth:`_claim_waits_for_veto`) the CA enters WAIT_VETO,
+        resolved to NORMAL by the :meth:`_process_claim_async` timer, contention
+        by :meth:`_process_addressclaim`; otherwise the address is used at once.
 
         :param int new_address:
             The source address to claim. Must be a valid (claimable) source
@@ -394,12 +403,11 @@ class ControllerApplication:
             self._send_address_claimed(new_address)
             self._device_address_preferred = new_address
             self._device_address_announced = new_address
-            if new_address > 127 and new_address < 248 and self.started:
+            if self._claim_waits_for_veto(new_address) and self.started:
                 self._device_address_state = ControllerApplication.State.WAIT_VETO
                 ecu = self._ecu
             else:
-                # Unstarted CAs and addresses from 0..127 and 248..253 claim
-                # immediately.
+                # Unstarted CAs do not wait: their claim timer is not running.
                 self._device_address = new_address
                 self._device_address_state = ControllerApplication.State.NORMAL
                 ecu = None
