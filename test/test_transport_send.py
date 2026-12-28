@@ -1,9 +1,11 @@
 """Sending multi-packet messages with both data link layers, frame by frame."""
 
+import queue
 import time
 
 import pytest
 
+import j1939
 from j1939.j1939_21 import J1939_21
 from j1939.j1939_22 import J1939_22
 from j1939.message_id import FrameFormat
@@ -77,3 +79,32 @@ def test_bytes_are_sent_like_a_list(dll_class, dest, size, data_type):
 
     data = list(range(size))
     assert frames(data_type(data)) == frames(data)
+
+
+def test_j1939_22_aborted_send_frees_its_session_number():
+    """J1939-22 has 8 RTS/CTS session numbers; an abort must not use one up."""
+    node = _Sender(J1939_22)
+    for _ in range(9):
+        assert node.send([1] * 100)
+        session = node.sent[-1][0] >> 4
+        abort = [15 | (session << 4)] + [0xFF] * 7 + [2, 0x00, PF, 0x00]
+        node.dll.notify(0x1C4D0000 | (LOCAL << 8) | PEER, abort, 0.0)
+        node.run()
+        assert not node.dll._snd_buffer
+
+
+def test_queued_message_starts_as_soon_as_the_connection_is_aborted():
+    sent = queue.Queue()
+    ecu = j1939.ElectronicControlUnit(
+        send_message=lambda can_id, ext, data, fd_format=False: sent.put(list(data))
+    )
+    try:
+        ecu.subscribe(lambda *args: None, LOCAL)
+        for size in (100, 50):
+            assert ecu.send_pgn(0, PF, PEER, 6, LOCAL, [1] * size)
+        assert sent.get(timeout=1.0)[:2] == [16, 100]
+        time.sleep(0.1)  # let the protocol thread go to sleep until T3
+        ecu.notify(0x1CEC0000 | (LOCAL << 8) | PEER, [255, 2, 0xFF, 0xFF, 0xFF, 0x00, PF, 0x00], 0.0)
+        assert sent.get(timeout=0.5)[:2] == [16, 50]
+    finally:
+        ecu.stop()

@@ -440,6 +440,7 @@ class J1939_21:
                 if buffer_hash in self._snd_buffer and self._snd_buffer[buffer_hash]['state'] == self.SendBufferState.WAITING_CTS:
                     self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                     self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
+                    self.__job_thread_wakeup()
                 # TODO: any more abort responses?
                 pass
             else:

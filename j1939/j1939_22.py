@@ -473,6 +473,7 @@ class J1939_22:
                             self.__put_bam_session(buf['session'])
                         elif buf['state'] == self.SendBufferState.TRANSMISSION_FINISHED:
                             del self._snd_buffer[bufid]
+                            self.__put_rts_cts_session(buf['session'])
                         else:
                             logger.critical('unknown SendBufferState %d', buf['state'])
                             del self._snd_buffer[bufid]
@@ -637,6 +638,7 @@ class J1939_22:
                     # cancel transmission
                     self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                     self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
+                    self.__job_thread_wakeup()
                 # TODO: any more abort responses?
             else:
                 raise RuntimeError('Received TP.CM with unknown control_byte %d', control_byte)
