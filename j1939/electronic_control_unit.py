@@ -565,6 +565,23 @@ class ElectronicControlUnit:
             dest_address=dest_address,
         )
 
+    def has_send_session(self, src_address, dest_address):
+        """Whether a multi-packet message is still being sent.
+
+        :meth:`send_pgn` returns as soon as a multi-packet message is started or
+        queued. This tells when it has ended, whether by the receiver's
+        acknowledgement, an abort or a timeout, so that a caller can wait for
+        one message before it hands over the next.
+
+        :param int src_address: address of the transmitter
+        :param int dest_address: address of the receiver, 255 (GLOBAL) for a broadcast
+        :return:
+            True while a multi-packet message from ``src_address`` to
+            ``dest_address`` is being sent or waits in the send queue.
+        :rtype: bool
+        """
+        return self.j1939_dll.has_send_session(src_address, dest_address)
+
     def send_message(self, can_id, extended_id, data, fd_format=False):
         """Send a raw CAN message to the bus.
 

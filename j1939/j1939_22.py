@@ -326,6 +326,14 @@ class J1939_22:
 
         return True
 
+    def has_send_session(self, src_address, dest_address):
+        """Whether a multi-packet message between these addresses is being sent."""
+        with self._buffer_lock:
+            return any(
+                buf['src_address'] == src_address and buf['dest_address'] == dest_address
+                for buf in self._snd_buffer.values()
+            )
+
     def drop_sessions(self, address):
         """Forget every session and waiting Multi-PG in which ``address`` is the local end.
 

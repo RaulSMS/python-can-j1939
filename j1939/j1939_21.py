@@ -226,6 +226,12 @@ class J1939_21:
         return True
 
 
+    def has_send_session(self, src_address, dest_address):
+        """Whether a multi-packet message between these addresses is being sent or queued."""
+        buffer_hash = self._buffer_hash(src_address, dest_address)
+        with self._buffer_lock:
+            return self._is_sending(buffer_hash) or buffer_hash in self._snd_que
+
     def drop_sessions(self, address):
         """Forget every session and queued message in which ``address`` is the local end.
 
