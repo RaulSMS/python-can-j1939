@@ -1,0 +1,62 @@
+"""Sending multi-packet messages with both data link layers, frame by frame."""
+
+import time
+
+import pytest
+
+from j1939.j1939_21 import J1939_21
+from j1939.j1939_22 import J1939_22
+from j1939.message_id import FrameFormat
+
+LOCAL = 0x90
+PEER = 0x80
+PF = 0xDF
+
+
+class _Sender:
+    """A data link layer whose job is run by hand and whose sent frames are kept."""
+
+    def __init__(self, dll_class):
+        self.sent = []
+        self.dll = dll_class(
+            send_message=lambda can_id, ext, data, **kwargs: self.sent.append(list(data)),
+            job_thread_wakeup=lambda: None,
+            notify_subscribers=lambda *args: None,
+            max_cmdt_packets=255,
+            minimum_tp_rts_cts_dt_interval=None,
+            minimum_tp_bam_dt_interval=0.0,
+            ecu_is_message_acceptable=lambda dest: dest == LOCAL,
+        )
+
+    def send(self, data, dest=PEER):
+        return self.dll.send_pgn(0, PF, dest, 6, LOCAL, data, 0, FrameFormat.FEFF)
+
+    def receive_cts(self, num_packets, next_packet):
+        if isinstance(self.dll, J1939_21):
+            can_id = 0x1CEC0000 | (LOCAL << 8) | PEER
+            data = [17, num_packets, next_packet, 0xFF, 0xFF, 0x00, PF, 0x00]
+        else:
+            can_id = 0x1C4D0000 | (LOCAL << 8) | PEER
+            data = [1, 0xFF, 0xFF, 0xFF, next_packet, 0, 0, num_packets, 0, 0x00, PF, 0x00]
+        self.dll.notify(can_id, data, 0.0)
+
+    def run(self, after=0.0, passes=1):
+        """Run the job as if `after` seconds had passed; return the frames it sent."""
+        self.sent.clear()
+        for _ in range(passes):
+            self.dll.async_job_thread(time.monotonic() + after)
+        return list(self.sent)
+
+
+@pytest.mark.parametrize("dll_class", [J1939_21, J1939_22])
+def test_hold_keeps_the_connection_open_for_t4(dll_class):
+    """The receiver repeats a hold every Th, so the originator has to wait longer than that."""
+    node = _Sender(dll_class)
+    node.send([1] * 100)
+    node.receive_cts(0, 1)
+
+    assert node.run(after=dll_class.Timeout.Th + 0.1) == []
+    assert node.dll._snd_buffer
+
+    assert len(node.run(after=dll_class.Timeout.T4 + 0.1)) == 1  # abort
+    assert not node.dll._snd_buffer

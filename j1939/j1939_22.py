@@ -546,8 +546,9 @@ class J1939_22:
                     return
                 if num_segments == 0:
                     # SAE J1939/22
-                    # receiver requests a pause
-                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.Th
+                    # receiver requests a pause: it repeats the hold every Th,
+                    # and the originator waits up to T4 for the next CTS
+                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T4
                     self.__job_thread_wakeup()
                     return
 
