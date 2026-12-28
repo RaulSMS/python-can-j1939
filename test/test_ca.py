@@ -404,7 +404,7 @@ def _commanded_address_name(arbitrary_address_capable=0):
 def test_commanded_address_claims_new_address(feeder):
     """A BAM Commanded Address (PGN 65240) whose NAME matches an
     arbitrary-address-capable CA causes that CA to claim the new address.
-    The new address (100) is < 128 so it is claimed immediately.
+    It is used once the claim has stood for the veto time.
     """
     feeder.can_messages = [
         (Feeder.MsgType.CANTX, 0x18EEFF80, [135, 214, 82, 83, 130, 201, 254, 210], 0.0),  # Address Claimed @128
@@ -549,3 +549,61 @@ def test_commanded_address_in_veto_range_claims_after_veto(feeder):
 
     assert new_ca.state == j1939.ControllerApplication.State.NORMAL
     assert new_ca.device_address == 200
+
+
+def _claimed(feeder, address, arbitrary_address_capable, **ca_kwargs):
+    """The CA's state just after it announces `address`, and once the veto time has passed."""
+    name = _commanded_address_name(arbitrary_address_capable)
+    feeder.can_messages = [
+        (Feeder.MsgType.CANTX, 0x18EEFF00 | address, list(name.bytes), 0.0),    # Address Claimed
+    ]
+    new_ca = j1939.ControllerApplication(name, address, **ca_kwargs)
+    feeder.ecu.add_ca(controller_application=new_ca)
+    new_ca.start(claim_delay=0.0)
+    time.sleep(0.100)
+    announced = new_ca.state
+    time.sleep(0.500)
+    return announced, new_ca.state
+
+
+@pytest.mark.parametrize("address", [0x10, 0xF9])
+def test_addr_claim_fixed_uses_reserved_address_at_once(feeder, address):
+    """J1939-81: a fixed-address CA may use an address in 0..127 or 248..253 straight after claiming it"""
+    normal = j1939.ControllerApplication.State.NORMAL
+    assert _claimed(feeder, address, arbitrary_address_capable=0) == (normal, normal)
+
+
+@pytest.mark.parametrize("address", [0x10, 0xF9])
+def test_addr_claim_arbitrary_waits_for_veto_at_any_address(feeder, address):
+    """J1939-81: an arbitrary address capable CA waits out the veto time at any address"""
+    state = j1939.ControllerApplication.State
+    assert _claimed(feeder, address, arbitrary_address_capable=1) == (state.WAIT_VETO, state.NORMAL)
+
+
+def test_change_address_of_arbitrary_ca_waits_for_veto_at_any_address(feeder):
+    """change_address() follows the same rule as the first claim"""
+    name = _commanded_address_name(arbitrary_address_capable=1)
+    feeder.can_messages = [(Feeder.MsgType.CANTX, 0x18EEFF64, list(name.bytes), 0.0)]
+    ca = feeder.ecu.add_ca(
+        controller_application=j1939.ControllerApplication(name, 0x80, bypass_address_claim=True)
+    )
+    ca.start()
+    assert ca.change_address(0x64)
+    assert ca.state == j1939.ControllerApplication.State.WAIT_VETO
+    time.sleep(0.400)
+    assert ca.device_address == 0x64
+
+
+@pytest.mark.parametrize("address", [0x10, 0xF9])
+@pytest.mark.parametrize("arbitrary_address_capable", [0, 1])
+def test_addr_claim_iso11783_5_always_waits_for_veto(feeder, address, arbitrary_address_capable):
+    """ISO 11783-5: every CA waits out the veto time, whatever its address"""
+    state = j1939.ControllerApplication.State
+    assert _claimed(
+        feeder, address, arbitrary_address_capable, network_management='iso11783-5'
+    ) == (state.WAIT_VETO, state.NORMAL)
+
+
+def test_unknown_network_management_is_refused():
+    with pytest.raises(ValueError):
+        j1939.ControllerApplication(_commanded_address_name(), 0x10, network_management='iso11783')

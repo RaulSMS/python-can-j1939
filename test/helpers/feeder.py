@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import queue
 import threading
@@ -40,6 +41,15 @@ class Feeder:
 
     def __init__(self):
         self.STOP_THREAD = object()
+
+        # Frames and PDUs are checked on the ECU's and the feeder's threads,
+        # where a failed assertion does not fail the test; the failures are
+        # kept here and raised by check()
+        self.failures = []
+
+        # What a test expects; it assigns its own lists
+        self.can_messages = []
+        self.pdus = []
 
         self._stopped = False
         self.message_queue = queue.Queue()
@@ -85,10 +95,12 @@ class Feeder:
         logger.info(
             f'send message ID: {can_id:04x}, data:   {[f"{val:02x}" for val in data]}'
         )
-        expected_data = self.can_messages.pop(0)
-        assert expected_data[0] == Feeder.MsgType.CANTX
-        assert can_id == expected_data[1]
-        assert data == expected_data[2]
+        with self._recording_failures():
+            assert self.can_messages, f'unexpected message ID {can_id:08x} data {list(data)}'
+            expected_data = self.can_messages.pop(0)
+            assert expected_data[0] == Feeder.MsgType.CANTX, f'sent ID {can_id:08x} data {list(data)} where {expected_data} was expected'
+            assert can_id == expected_data[1], f'sent ID {can_id:08x} where {expected_data[1]:08x} was expected'
+            assert list(data) == list(expected_data[2]), f'sent {list(data)} where {list(expected_data[2])} was expected'
         self._inject_messages_into_ecu()
 
     def _on_message(self, priority, pgn, sa, timestamp, data):
@@ -108,13 +120,28 @@ class Feeder:
         logger.info(
             f'received from sa {sa:02x} pgn {pgn:04x} data: {[f"{val:02x}" for val in data]}'
         )
-        expected_data = self.pdus.pop(0)
-        assert expected_data[0] == Feeder.MsgType.PDU
-        assert pgn == expected_data[1]
-        if isinstance(data, list):
-            assert data == expected_data[2]
-        else:
-            assert data is None
+        with self._recording_failures():
+            assert self.pdus, f'unexpected PDU pgn {pgn:04x} data {list(data)}'
+            expected_data = self.pdus.pop(0)
+            assert expected_data[0] == Feeder.MsgType.PDU
+            assert pgn == expected_data[1], f'received PGN {pgn:04x} where {expected_data[1]:04x} was expected'
+            assert list(data) == list(expected_data[2]), f'received {list(data)} where {list(expected_data[2])} was expected'
+
+    @contextlib.contextmanager
+    def _recording_failures(self):
+        try:
+            yield
+        except Exception as failure:
+            self.failures.append(failure)
+            # nothing after it will match: let the waiting test return
+            self.can_messages = []
+            self.pdus = []
+
+    def check(self):
+        """Raise the first failure of a background thread."""
+        failures, self.failures = self.failures, []
+        if failures:
+            raise failures[0]
 
     def pdus_from_messages(self):
         self.pdus = []
@@ -142,6 +169,7 @@ class Feeder:
         # wait for final processing
         time.sleep(0.100)
         self.ecu.unsubscribe(self._on_message)
+        self.check()
 
     def send(self, pdu, source, destination):
         self.ecu.subscribe(self._on_message)
@@ -155,6 +183,7 @@ class Feeder:
         # wait for final processing
         time.sleep(0.100)
         self.ecu.unsubscribe(self._on_message)
+        self.check()
 
     def stop(self):
         if self._stopped:

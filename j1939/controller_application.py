@@ -54,7 +54,7 @@ class ControllerApplication:
                 "(NULL (254) and GLOBAL (255) are not claimable addresses)"
             )
 
-    def __init__(self, name, device_address_preferred=None, bypass_address_claim=False):
+    def __init__(self, name, device_address_preferred=None, bypass_address_claim=False, network_management='j1939-81'):
         """
         :param name:
             A j1939 :class:`j1939.Name` instance
@@ -62,13 +62,19 @@ class ControllerApplication:
             The device_address this CA should claim on the bus.
         :param bypass_address_claim:
             Flag to bypass address claim procedure
+        :param network_management:
+            The address claim rules the CA follows: 'j1939-81', or 'iso11783-5', under
+            which every claim waits out the veto time before the address is used
         :raises ValueError:
             If ``device_address_preferred`` is not ``None`` and is outside the
-            claimable range 0..253.
+            claimable range 0..253, or ``network_management`` is unknown.
         """
+        if network_management not in ('j1939-81', 'iso11783-5'):
+            raise ValueError(f"network_management must be 'j1939-81' or 'iso11783-5', not {network_management!r}")
         if device_address_preferred is not None:
             ControllerApplication._check_source_address(device_address_preferred)
         self._name = name
+        self._network_management = network_management
         self._device_address_preferred = device_address_preferred
         if bypass_address_claim and (device_address_preferred is not None):
             self._device_address_announced = device_address_preferred
@@ -213,6 +219,17 @@ class ControllerApplication:
         if ecu is not None:
             ecu.remove_timer(self._process_claim_async)
 
+    def _claim_waits_for_veto(self, address):
+        """Whether a claim of ``address`` must stand for the veto time before the address is used.
+
+        J1939-81 lets only a fixed-address CA, one whose NAME is not arbitrary
+        address capable, use an address in 0..127 or 248..253 at once; ISO 11783-5
+        lets no CA.
+        """
+        if self._network_management == 'iso11783-5' or self._name.arbitrary_address_capable:
+            return True
+        return 128 <= address <= 247
+
     def _process_claim_async(self, cookie):
         with self._lifecycle_lock:
             if not self._ecu or not self.started:
@@ -223,11 +240,10 @@ class ControllerApplication:
                 if self._device_address_preferred is not None:
                     self._device_address_announced = self._device_address_preferred
                     self._send_address_claimed(self._device_address_announced)
-                    if self._device_address_announced > 127 and self._device_address_announced < 248:
+                    if self._claim_waits_for_veto(self._device_address_announced):
                         self._device_address_state = ControllerApplication.State.WAIT_VETO
                         time_to_sleep = ControllerApplication.ClaimTimeout.VETO
                     else:
-                        # addresses from 0..127 and 248..253 should start immediately
                         self._device_address = self._device_address_announced
                         self._device_address_state = ControllerApplication.State.NORMAL
             elif self._device_address_state == ControllerApplication.State.WAIT_VETO:
@@ -281,6 +297,8 @@ class ControllerApplication:
                 logger.info("We have to release our address '%d' because the contenders name is less than ours", src_address)
                 # TODO: are there any state variables we have to care about?
                 self._device_address = j1939.ParameterGroupNumber.Address.NULL
+                # transport sessions cannot continue: the address is the contender's now
+                self._ecu_ref.j1939_dll.drop_sessions(src_address)
                 # TODO: maybe we should call an overloadable function here
                 if not self._name.arbitrary_address_capable:
                     # bad luck
@@ -346,9 +364,10 @@ class ControllerApplication:
     def change_address(self, new_address):
         """Change this CA's source address using the J1939 claim procedure.
 
-        The CA object and its subscriptions remain in place. Addresses in the
-        128..247 range enter the veto procedure when the CA is started; all
-        other valid addresses become active immediately.
+        The CA object and its subscriptions remain in place. When the CA is
+        started, the address becomes active after the veto time; only a
+        fixed-address CA that follows J1939-81 uses one in 0..127 or 248..253
+        at once.
 
         :param int new_address:
             A claimable source address in the range 0..253. NULL (254) and
@@ -363,10 +382,10 @@ class ControllerApplication:
         """Initiate the J1939-81 address-claim procedure at the given address.
 
         Reuses the existing claim state machine: an Address Claimed message is
-        transmitted immediately at the new source address. Addresses in the
-        128..247 range enter WAIT_VETO (resolved to NORMAL by the
-        :meth:`_process_claim_async` timer, contention by
-        :meth:`_process_addressclaim`); all other addresses claim immediately.
+        transmitted immediately at the new source address. If the claim has to
+        wait (see :meth:`_claim_waits_for_veto`) the CA enters WAIT_VETO,
+        resolved to NORMAL by the :meth:`_process_claim_async` timer, contention
+        by :meth:`_process_addressclaim`; otherwise the address is used at once.
 
         :param int new_address:
             The source address to claim. Must be a valid (claimable) source
@@ -388,18 +407,20 @@ class ControllerApplication:
                 logger.warning("Ignoring address claim because the CA is not associated with an ECU")
                 return False
 
+            released_address = self._device_address if self._device_address_state == ControllerApplication.State.NORMAL else None
             self._send_address_claimed(new_address)
             self._device_address_preferred = new_address
             self._device_address_announced = new_address
-            if new_address > 127 and new_address < 248 and self.started:
+            if self._claim_waits_for_veto(new_address) and self.started:
                 self._device_address_state = ControllerApplication.State.WAIT_VETO
                 ecu = self._ecu
             else:
-                # Unstarted CAs and addresses from 0..127 and 248..253 claim
-                # immediately.
+                # Unstarted CAs do not wait: their claim timer is not running.
                 self._device_address = new_address
                 self._device_address_state = ControllerApplication.State.NORMAL
                 ecu = None
+            if released_address is not None and released_address != new_address:
+                self._ecu.j1939_dll.drop_sessions(released_address)
 
         # Re-arm the veto timeout outside the lifecycle lock so this path
         # cannot invert the CA and ECU timer locks.

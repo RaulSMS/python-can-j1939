@@ -49,10 +49,17 @@ think of PDUs as the CAN messages.
     ControllerApplications (CA)
 - ECU (CA) Naming according SAE J1939/81
 - full featured address claiming procedure according SAE J1939/81
+  - or according ISO 11783-5, with `network_management='iso11783-5'`
 - full support of transport protocol (up to 1785 bytes) according SAE
     J1939/21 for sending and receiving
   - Connection Mode Data Transfers (CMDT)
   - Broadcast Announce Message (BAM)
+- support of the extended transport protocol (1786 up to 117440505 bytes)
+    according ISO 11783-3 for sending and receiving
+  - destination specific only; `send_pgn` uses it for any destination
+        specific message longer than 1785 bytes
+  - `max_etp_cmdt_packets` sets the packets requested per CTS when
+        receiving (default 16)
 - support of Multi-PG according SAE J1939/22
   - currently FEFF (Flexible Data Rate Extended Frame Format)
         supported only
