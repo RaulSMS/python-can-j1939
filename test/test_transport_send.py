@@ -60,3 +60,20 @@ def test_hold_keeps_the_connection_open_for_t4(dll_class):
 
     assert len(node.run(after=dll_class.Timeout.T4 + 0.1)) == 1  # abort
     assert not node.dll._snd_buffer
+
+
+@pytest.mark.parametrize("dll_class", [J1939_21, J1939_22])
+@pytest.mark.parametrize("dest", [PEER, 0xFF])
+@pytest.mark.parametrize("size", [5, 20, 100])
+@pytest.mark.parametrize("data_type", [bytes, bytearray])
+def test_bytes_are_sent_like_a_list(dll_class, dest, size, data_type):
+    def frames(data):
+        node = _Sender(dll_class)
+        assert node.send(data, dest)
+        sent = list(node.sent)
+        if dest == PEER and node.dll._snd_buffer:
+            node.receive_cts(255, 1)
+        return sent + node.run(after=0.001, passes=30)
+
+    data = list(range(size))
+    assert frames(data_type(data)) == frames(data)
