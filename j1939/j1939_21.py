@@ -3,6 +3,7 @@ import threading
 import time
 from collections import deque
 
+from .iso11783_etp import ISO11783_ETP
 from .message_id import MessageId
 from .parameter_group_number import ParameterGroupNumber
 
@@ -11,6 +12,9 @@ logger = logging.getLogger(__name__)
 class J1939_21:
     # Multi-packet messages that may wait for a busy connection, per connection
     MAX_QUEUED_MESSAGES = 100
+
+    # Longest message TP can carry (SAE J1939-21 / ISO 11783-3 6.10)
+    TP_MAX_MESSAGE_SIZE = 1785
 
     class ConnectionMode:
         RTS = 16
@@ -44,7 +48,7 @@ class J1939_21:
         SENDING_BM              = 2 # sending broadcast packages
         TRANSMISSION_FINISHED   = 3 # finished, remove buffer
 
-    def __init__(self, send_message, job_thread_wakeup, notify_subscribers, max_cmdt_packets, minimum_tp_rts_cts_dt_interval, minimum_tp_bam_dt_interval, ecu_is_message_acceptable):
+    def __init__(self, send_message, job_thread_wakeup, notify_subscribers, max_cmdt_packets, minimum_tp_rts_cts_dt_interval, minimum_tp_bam_dt_interval, ecu_is_message_acceptable, max_etp_cmdt_packets=ISO11783_ETP.DEFAULT_MAX_CTS_PACKETS):
         # Receive buffers
         self._rcv_buffer = {}
         # Send buffers
@@ -79,6 +83,15 @@ class J1939_21:
         self.__notify_subscribers = notify_subscribers
         self.__ecu_is_message_acceptable = ecu_is_message_acceptable
 
+        # Destination specific messages longer than TP can carry
+        self.etp = ISO11783_ETP(
+            send_message=send_message,
+            job_thread_wakeup=job_thread_wakeup,
+            max_cmdt_packets=max_etp_cmdt_packets,
+            minimum_dt_interval=minimum_tp_rts_cts_dt_interval,
+            tp_receiving=lambda src_address, dest_address: self._buffer_hash(src_address, dest_address) in self._rcv_buffer,
+        )
+
     def add_ca(self, ca):
         with self._cas_lock:
             self._cas.append(ca)
@@ -109,6 +122,10 @@ class J1939_21:
         :rtype: int
         """
         return ((src_address & 0xFF) << 8) | (dest_address & 0xFF)
+
+    def _is_sending(self, buffer_hash):
+        """Whether a TP or ETP connection is open to send on. ``_buffer_lock`` must be held."""
+        return buffer_hash in self._snd_buffer or self.etp.has_send_session(buffer_hash >> 8, buffer_hash & 0xFF)
 
     def _put_multi_msg(self, data, dest_address, src_address, priority, pgn, buffer_hash):
         """Open the connection for a multi-packet message and announce it.
@@ -142,9 +159,12 @@ class J1939_21:
                 "next_packet_to_send": 0,
             }
         else:
-            # send RTS/CTS
             if pgn.is_pdu1_format:
                 pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
+            if message_size > self.TP_MAX_MESSAGE_SIZE:
+                self.etp.start_send(src_address, dest_address, pgn.value, data)
+                return
+            # send RTS/CTS
             self.__send_tp_rts(
                     src_address,
                     dest_address,
@@ -178,11 +198,15 @@ class J1939_21:
             mid = MessageId(priority=priority, parameter_group_number=pgn.value, source_address=src_address)
             self.__send_message(mid.can_id, True, data)
         else:
+            max_message_size = self.TP_MAX_MESSAGE_SIZE if dest_address == ParameterGroupNumber.Address.GLOBAL else ISO11783_ETP.MAX_MESSAGE_SIZE
+            if len(data) > max_message_size:
+                logger.error("message of %d bytes to 0x%02X rejected, the limit is %d", len(data), dest_address, max_message_size)
+                return False
             # init sequence
             # known limitation: only one BAM can be sent in parallel to a destination node
             buffer_hash = self._buffer_hash(src_address, dest_address)
             with self._buffer_lock:
-                if buffer_hash in self._snd_buffer or buffer_hash in self._snd_que:
+                if self._is_sending(buffer_hash) or buffer_hash in self._snd_que:
                     # There is already a sequence active for this pair, or
                     # older messages are waiting: queue up behind them
                     waiting = self._snd_que.setdefault(buffer_hash, deque())
@@ -214,6 +238,7 @@ class J1939_21:
             self._snd_buffer = {key: buf for key, buf in self._snd_buffer.items() if buf['src_address'] != address}
             self._rcv_buffer = {key: buf for key, buf in self._rcv_buffer.items() if buf['dest_address'] != address}
             self._snd_que = {key: waiting for key, waiting in self._snd_que.items() if waiting[0]['src_address'] != address}
+            self.etp.drop_sessions(address)
 
     def _start_queued_messages(self):
         """Start the next waiting message of each connection that is free.
@@ -223,7 +248,7 @@ class J1939_21:
         :rtype: bool
         """
         with self._buffer_lock:
-            ready = [key for key in self._snd_que if key not in self._snd_buffer]
+            ready = [key for key in self._snd_que if not self._is_sending(key)]
             for key in ready:
                 message = self._snd_que[key].popleft()
                 if not self._snd_que[key]:
@@ -327,6 +352,8 @@ class J1939_21:
                             logger.critical("unknown SendBufferState %d", buf['state'])
                             del self._snd_buffer[bufid]
 
+            next_wakeup = min(next_wakeup, self.etp.async_job_thread(now))
+
         if self._start_queued_messages():
             next_wakeup = now  # run again to schedule the started messages
 
@@ -357,7 +384,7 @@ class J1939_21:
                 num_packages = data[3]
                 max_num_packages = data[4] # Maximum number of segments that can be sent in response to one CTS.
                 buffer_hash = self._buffer_hash(src_address, dest_address)
-                if buffer_hash in self._rcv_buffer:
+                if buffer_hash in self._rcv_buffer or self.etp.has_receive_session(src_address, dest_address):
                     # according SAE J1939-21 we have to send an ABORT if an active
                     # transmission is already established
                     self.__send_tp_abort(dest_address, src_address, self.ConnectionAbortReason.BUSY, pgn)
@@ -645,6 +672,13 @@ class J1939_21:
         elif pgn_value == ParameterGroupNumber.PGN.DATATRANSFER:
             if owns_dest:
                 self._process_tp_dt(mid, dest_address, data, timestamp)
+        elif pgn_value in (ParameterGroupNumber.PGN.ETP_CM, ParameterGroupNumber.PGN.ETP_DT):
+            if owns_dest:
+                process = self.etp.process_cm if pgn_value == ParameterGroupNumber.PGN.ETP_CM else self.etp.process_dt
+                with self._buffer_lock:
+                    message = process(mid, dest_address, data, timestamp)
+                if message is not None:
+                    self.__notify_subscribers(*message)
         else:
             # simple single-frame peer-to-peer PDU1: passive delivery only.
             # _notify_subscribers honors wildcard/callable/exact subscribers, so a
