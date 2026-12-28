@@ -49,6 +49,7 @@ think of PDUs as the CAN messages.
     ControllerApplications (CA)
 - ECU (CA) Naming according SAE J1939/81
 - full featured address claiming procedure according SAE J1939/81
+  - or according ISO 11783-5, with `network_management='iso11783-5'`
 - full support of transport protocol (up to 1785 bytes) according SAE
     J1939/21 for sending and receiving
   - Connection Mode Data Transfers (CMDT)

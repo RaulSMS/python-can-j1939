@@ -592,3 +592,18 @@ def test_change_address_of_arbitrary_ca_waits_for_veto_at_any_address(feeder):
     assert ca.state == j1939.ControllerApplication.State.WAIT_VETO
     time.sleep(0.400)
     assert ca.device_address == 0x64
+
+
+@pytest.mark.parametrize("address", [0x10, 0xF9])
+@pytest.mark.parametrize("arbitrary_address_capable", [0, 1])
+def test_addr_claim_iso11783_5_always_waits_for_veto(feeder, address, arbitrary_address_capable):
+    """ISO 11783-5: every CA waits out the veto time, whatever its address"""
+    state = j1939.ControllerApplication.State
+    assert _claimed(
+        feeder, address, arbitrary_address_capable, network_management='iso11783-5'
+    ) == (state.WAIT_VETO, state.NORMAL)
+
+
+def test_unknown_network_management_is_refused():
+    with pytest.raises(ValueError):
+        j1939.ControllerApplication(_commanded_address_name(), 0x10, network_management='iso11783')
