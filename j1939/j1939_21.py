@@ -70,6 +70,8 @@ class J1939_21:
 
         # Lock protecting _rcv_buffer and _snd_buffer — accessed from both the
         # Notifier thread (notify/process_tp_*) and the protocol job thread (async_job_thread).
+        # Subscribers and CAs are called without it: they may send, or wait for
+        # a thread that does.
         self._buffer_lock = threading.Lock()
 
         self.__job_thread_wakeup = job_thread_wakeup
@@ -109,6 +111,11 @@ class J1939_21:
         return ((src_address & 0xFF) << 8) | (dest_address & 0xFF)
 
     def _put_multi_msg(self, data, dest_address, src_address, priority, pgn, buffer_hash):
+        """Open the connection for a multi-packet message and announce it.
+
+        Must be called with ``_buffer_lock`` held, so that the answer to the
+        announcement is not processed before the connection is registered.
+        """
         message_size = len(data)
         num_packets = (
             int(message_size / 7)
@@ -122,19 +129,18 @@ class J1939_21:
                 src_address, priority, pgn.value, message_size, num_packets
             )
             # init new buffer for this connection
-            with self._buffer_lock:
-                self._snd_buffer[buffer_hash] = {
-                    "pgn": pgn.value,
-                    "priority": priority,
-                    "message_size": message_size,
-                    "num_packages": num_packets,
-                    "data": data,
-                    "state": self.SendBufferState.SENDING_BM,
-                    "deadline": time.monotonic() + self._minimum_tp_bam_dt_interval,
-                    "src_address": src_address,
-                    "dest_address": ParameterGroupNumber.Address.GLOBAL,
-                    "next_packet_to_send": 0,
-                }
+            self._snd_buffer[buffer_hash] = {
+                "pgn": pgn.value,
+                "priority": priority,
+                "message_size": message_size,
+                "num_packages": num_packets,
+                "data": data,
+                "state": self.SendBufferState.SENDING_BM,
+                "deadline": time.monotonic() + self._minimum_tp_bam_dt_interval,
+                "src_address": src_address,
+                "dest_address": ParameterGroupNumber.Address.GLOBAL,
+                "next_packet_to_send": 0,
+            }
         else:
             # send RTS/CTS
             if pgn.is_pdu1_format:
@@ -149,20 +155,19 @@ class J1939_21:
                     min(self._max_cmdt_packets, num_packets),
                 )
             # init new buffer for this connection
-            with self._buffer_lock:
-                self._snd_buffer[buffer_hash] = {
-                    "pgn": pgn.value,
-                    "priority": priority,
-                    "message_size": message_size,
-                    "num_packages": num_packets,
-                    "data": data,
-                    "state": self.SendBufferState.WAITING_CTS,
-                    "deadline": time.monotonic() + self.Timeout.T3,
-                    "src_address": src_address,
-                    "dest_address": dest_address,
-                    "next_packet_to_send": 0,
-                    "next_wait_on_cts": 0,
-                }
+            self._snd_buffer[buffer_hash] = {
+                "pgn": pgn.value,
+                "priority": priority,
+                "message_size": message_size,
+                "num_packages": num_packets,
+                "data": data,
+                "state": self.SendBufferState.WAITING_CTS,
+                "deadline": time.monotonic() + self.Timeout.T3,
+                "src_address": src_address,
+                "dest_address": dest_address,
+                "next_packet_to_send": 0,
+                "next_wait_on_cts": 0,
+            }
 
     def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format, dest_address=None):
         pgn = ParameterGroupNumber(data_page, pdu_format, pdu_specific)
@@ -191,7 +196,7 @@ class J1939_21:
                                     'data': data[:], # the caller may reuse its list
                                     'dest_address': dest_address})
                     return True
-            self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash)
+                self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash)
             self.__job_thread_wakeup()
 
         return True
@@ -205,18 +210,12 @@ class J1939_21:
         :rtype: bool
         """
         with self._buffer_lock:
-            ready = [(key, waiting[0]) for key, waiting in self._snd_que.items() if key not in self._snd_buffer]
-
-        for key, message in ready:
-            try:
+            ready = [key for key in self._snd_que if key not in self._snd_buffer]
+            for key in ready:
+                message = self._snd_que[key].popleft()
+                if not self._snd_que[key]:
+                    del self._snd_que[key]
                 self._put_multi_msg(**message)
-            finally:
-                # Only removed now, so that send_pgn() keeps queueing behind
-                # this message until its connection is marked as busy.
-                with self._buffer_lock:
-                    self._snd_que[key].popleft()
-                    if not self._snd_que[key]:
-                        del self._snd_que[key]
         return bool(ready)
 
     def async_job_thread(self, now):
@@ -258,12 +257,8 @@ class J1939_21:
                             while buf['next_packet_to_send'] < buf['num_packages']:
                                 package = buf['next_packet_to_send']
                                 offset = package * 7
-                                data = buf['data'][offset:]
-                                if len(data)>7:
-                                    data = data[:7]
-                                else:
-                                    while len(data)<7:
-                                        data.append(255)
+                                data = list(buf['data'][offset:offset + 7])
+                                data += [255] * (7 - len(data))
                                 data.insert(0, package+1)
 
                                 # modify the snd_buffer state in anticipation
@@ -293,12 +288,8 @@ class J1939_21:
                         elif buf['state'] == self.SendBufferState.SENDING_BM:
                             # send next broadcast message...
                             offset = buf['next_packet_to_send'] * 7
-                            data = buf['data'][offset:]
-                            if len(data)>7:
-                                data = data[:7]
-                            else:
-                                while len(data)<7:
-                                    data.append(255)
+                            data = list(buf['data'][offset:offset + 7])
+                            data += [255] * (7 - len(data))
                             data.insert(0, buf['next_packet_to_send']+1)
 
                             # modify the snd_buffer state in anticipation
@@ -345,6 +336,7 @@ class J1939_21:
         pgn = data[5] | (data[6] << 8) | (data[7] << 16)
 
         src_address = mid.source_address
+        send_acknowledged = False
 
         with self._buffer_lock:
             if control_byte == self.ConnectionMode.RTS:
@@ -387,8 +379,9 @@ class J1939_21:
                     return
                 if num_packages == 0:
                     # SAE J1939/21
-                    # receiver requests a pause
-                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.Th
+                    # receiver requests a pause: it repeats the hold every Th,
+                    # and the originator waits up to T4 for the next CTS
+                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T4
                     self.__job_thread_wakeup()
                     return
 
@@ -411,10 +404,7 @@ class J1939_21:
                 if buffer_hash not in self._snd_buffer:
                     self.__send_tp_abort(dest_address, src_address, self.ConnectionAbortReason.RESOURCES, pgn)
                     return
-                # TODO: should we inform the application about the successful transmission?
-                # Notify subscribers here to be used for the memory access server to know when to send operation complete
-                self.__notify_subscribers(mid.priority,pgn,mid.source_address,dest_address,timestamp,data)
-
+                send_acknowledged = True
                 self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                 self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
                 self.__job_thread_wakeup()
@@ -447,10 +437,16 @@ class J1939_21:
                 if buffer_hash in self._snd_buffer and self._snd_buffer[buffer_hash]['state'] == self.SendBufferState.WAITING_CTS:
                     self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                     self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
+                    self.__job_thread_wakeup()
                 # TODO: any more abort responses?
                 pass
             else:
                 raise RuntimeError("Received TP.CM with unknown control_byte %d", control_byte)
+
+        if send_acknowledged:
+            # TODO: should we inform the application about the successful transmission?
+            # Notify subscribers here to be used for the memory access server to know when to send operation complete
+            self.__notify_subscribers(mid.priority, pgn, src_address, dest_address, timestamp, data)
 
     def _process_tp_dt(self, mid, dest_address, data, timestamp):
         sequence_number = data[0]
@@ -492,28 +488,16 @@ class J1939_21:
             self._rcv_buffer[buffer_hash]['data'].extend(data[1:])
             self._rcv_buffer[buffer_hash]['next_expected_packet'] += 1
 
-            # message is complete with sending an acknowledge
-            if len(self._rcv_buffer[buffer_hash]['data']) >= self._rcv_buffer[buffer_hash]['message_size']:
-                logger.info("finished RCV of PGN {} with size {}".format(self._rcv_buffer[buffer_hash]['pgn'], self._rcv_buffer[buffer_hash]['message_size']))
-                # shorten data to message_size
-                self._rcv_buffer[buffer_hash]['data'] = self._rcv_buffer[buffer_hash]['data'][:self._rcv_buffer[buffer_hash]['message_size']]
+            message_complete = len(self._rcv_buffer[buffer_hash]['data']) >= self._rcv_buffer[buffer_hash]['message_size']
+            if message_complete:
+                message = self._rcv_buffer.pop(buffer_hash)
+                logger.info("finished RCV of PGN {} with size {}".format(message['pgn'], message['message_size']))
                 # finished reassembly
                 if dest_address != ParameterGroupNumber.Address.GLOBAL:
-                    self.__send_tp_eom_ack(dest_address, src_address, self._rcv_buffer[buffer_hash]['message_size'], self._rcv_buffer[buffer_hash]['num_packages'], self._rcv_buffer[buffer_hash]['pgn'])
-                if self._rcv_buffer[buffer_hash]['pgn'] == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
-                    # route Commanded Address (J1939-81) to the registered CAs and
-                    # consume it (do not forward to generic subscribers, consistent
-                    # with ADDRESSCLAIM/REQUEST handling in notify())
-                    for ca in self._cas_snapshot():
-                        ca._process_commanded_address(src_address, self._rcv_buffer[buffer_hash]['data'], timestamp)
-                else:
-                    self.__notify_subscribers(mid.priority, self._rcv_buffer[buffer_hash]['pgn'], src_address, dest_address, timestamp, self._rcv_buffer[buffer_hash]['data'])
-                del self._rcv_buffer[buffer_hash]
-                self.__job_thread_wakeup()
-                return
+                    self.__send_tp_eom_ack(dest_address, src_address, message['message_size'], message['num_packages'], message['pgn'])
 
             # clear to send
-            if (dest_address != ParameterGroupNumber.Address.GLOBAL) and (sequence_number >= self._rcv_buffer[buffer_hash]['next_packet']):
+            elif (dest_address != ParameterGroupNumber.Address.GLOBAL) and (sequence_number >= self._rcv_buffer[buffer_hash]['next_packet']):
 
                 # send cts
                 number_of_packets_that_can_be_sent = min( self._rcv_buffer[buffer_hash]['num_packages_max_rec'], self._rcv_buffer[buffer_hash]['num_packages'] - self._rcv_buffer[buffer_hash]['next_packet'] )
@@ -525,11 +509,23 @@ class J1939_21:
                                                                    self._rcv_buffer[buffer_hash]['num_packages'])
 
                 self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T2
-                self.__job_thread_wakeup()
-                return
 
-            self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T1
+            else:
+                self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T1
+
             self.__job_thread_wakeup()
+
+        if message_complete:
+            # shorten data to message_size
+            data = message['data'][:message['message_size']]
+            if message['pgn'] == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
+                # route Commanded Address (J1939-81) to the registered CAs and
+                # consume it (do not forward to generic subscribers, consistent
+                # with ADDRESSCLAIM/REQUEST handling in notify())
+                for ca in self._cas_snapshot():
+                    ca._process_commanded_address(src_address, data, timestamp)
+            else:
+                self.__notify_subscribers(mid.priority, message['pgn'], src_address, dest_address, timestamp, data)
 
     def __send_tp_dt(self, src_address, dest_address, data):
         pgn = ParameterGroupNumber(0, 235, dest_address)
