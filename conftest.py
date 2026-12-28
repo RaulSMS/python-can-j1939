@@ -15,3 +15,4 @@ def feeder():
             feeder.stop()
         except Exception:
             pass
+    feeder.check()

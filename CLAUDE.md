@@ -41,6 +41,9 @@ The stack is layered: an **ECU** owns a **data-link layer** object and one or mo
   callback signature above and implement the transport protocols (TP-BAM, TP-CMDT / RTS-CTS,
   and for J1939-22 the FD multi-session variants and Multi-PG / FEFF). Changes that touch
   protocol behaviour usually need parallel updates in both files.
+- `j1939/iso11783_etp.py` — `ISO11783_ETP`, the ISO 11783-3 Extended Transport Protocol. The
+  J1939-21 DLL owns one and hands it destination specific messages longer than 1785 bytes. It runs
+  under the DLL's buffer lock and returns messages for the DLL to deliver.
 - `j1939/controller_application.py` — `ControllerApplication` (CA) implements J1939/81 address
   claiming, state machine (`NONE` → `WAITING_VETO` → `NORMAL` / `CANNOT_CLAIM`), per-CA
   subscriptions, and `send_pgn` (which dispatches to the ECU's DLL).

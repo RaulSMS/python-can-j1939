@@ -3,6 +3,7 @@ import threading
 import time
 from collections import deque
 
+from .iso11783_etp import ISO11783_ETP
 from .message_id import MessageId
 from .parameter_group_number import ParameterGroupNumber
 
@@ -11,6 +12,9 @@ logger = logging.getLogger(__name__)
 class J1939_21:
     # Multi-packet messages that may wait for a busy connection, per connection
     MAX_QUEUED_MESSAGES = 100
+
+    # Longest message TP can carry (SAE J1939-21 / ISO 11783-3 6.10)
+    TP_MAX_MESSAGE_SIZE = 1785
 
     class ConnectionMode:
         RTS = 16
@@ -44,7 +48,7 @@ class J1939_21:
         SENDING_BM              = 2 # sending broadcast packages
         TRANSMISSION_FINISHED   = 3 # finished, remove buffer
 
-    def __init__(self, send_message, job_thread_wakeup, notify_subscribers, max_cmdt_packets, minimum_tp_rts_cts_dt_interval, minimum_tp_bam_dt_interval, ecu_is_message_acceptable):
+    def __init__(self, send_message, job_thread_wakeup, notify_subscribers, max_cmdt_packets, minimum_tp_rts_cts_dt_interval, minimum_tp_bam_dt_interval, ecu_is_message_acceptable, max_etp_cmdt_packets=ISO11783_ETP.DEFAULT_MAX_CTS_PACKETS):
         # Receive buffers
         self._rcv_buffer = {}
         # Send buffers
@@ -70,12 +74,23 @@ class J1939_21:
 
         # Lock protecting _rcv_buffer and _snd_buffer — accessed from both the
         # Notifier thread (notify/process_tp_*) and the protocol job thread (async_job_thread).
+        # Subscribers and CAs are called without it: they may send, or wait for
+        # a thread that does.
         self._buffer_lock = threading.Lock()
 
         self.__job_thread_wakeup = job_thread_wakeup
         self.__send_message = send_message
         self.__notify_subscribers = notify_subscribers
         self.__ecu_is_message_acceptable = ecu_is_message_acceptable
+
+        # Destination specific messages longer than TP can carry
+        self.etp = ISO11783_ETP(
+            send_message=send_message,
+            job_thread_wakeup=job_thread_wakeup,
+            max_cmdt_packets=max_etp_cmdt_packets,
+            minimum_dt_interval=minimum_tp_rts_cts_dt_interval,
+            tp_receiving=lambda src_address, dest_address: self._buffer_hash(src_address, dest_address) in self._rcv_buffer,
+        )
 
     def add_ca(self, ca):
         with self._cas_lock:
@@ -108,7 +123,16 @@ class J1939_21:
         """
         return ((src_address & 0xFF) << 8) | (dest_address & 0xFF)
 
+    def _is_sending(self, buffer_hash):
+        """Whether a TP or ETP connection is open to send on. ``_buffer_lock`` must be held."""
+        return buffer_hash in self._snd_buffer or self.etp.has_send_session(buffer_hash >> 8, buffer_hash & 0xFF)
+
     def _put_multi_msg(self, data, dest_address, src_address, priority, pgn, buffer_hash):
+        """Open the connection for a multi-packet message and announce it.
+
+        Must be called with ``_buffer_lock`` held, so that the answer to the
+        announcement is not processed before the connection is registered.
+        """
         message_size = len(data)
         num_packets = (
             int(message_size / 7)
@@ -122,23 +146,25 @@ class J1939_21:
                 src_address, priority, pgn.value, message_size, num_packets
             )
             # init new buffer for this connection
-            with self._buffer_lock:
-                self._snd_buffer[buffer_hash] = {
-                    "pgn": pgn.value,
-                    "priority": priority,
-                    "message_size": message_size,
-                    "num_packages": num_packets,
-                    "data": data,
-                    "state": self.SendBufferState.SENDING_BM,
-                    "deadline": time.monotonic() + self._minimum_tp_bam_dt_interval,
-                    "src_address": src_address,
-                    "dest_address": ParameterGroupNumber.Address.GLOBAL,
-                    "next_packet_to_send": 0,
-                }
+            self._snd_buffer[buffer_hash] = {
+                "pgn": pgn.value,
+                "priority": priority,
+                "message_size": message_size,
+                "num_packages": num_packets,
+                "data": data,
+                "state": self.SendBufferState.SENDING_BM,
+                "deadline": time.monotonic() + self._minimum_tp_bam_dt_interval,
+                "src_address": src_address,
+                "dest_address": ParameterGroupNumber.Address.GLOBAL,
+                "next_packet_to_send": 0,
+            }
         else:
-            # send RTS/CTS
             if pgn.is_pdu1_format:
                 pgn.pdu_specific = 0  # this is 0 for peer-to-peer transfer
+            if message_size > self.TP_MAX_MESSAGE_SIZE:
+                self.etp.start_send(src_address, dest_address, pgn.value, data)
+                return
+            # send RTS/CTS
             self.__send_tp_rts(
                     src_address,
                     dest_address,
@@ -149,20 +175,19 @@ class J1939_21:
                     min(self._max_cmdt_packets, num_packets),
                 )
             # init new buffer for this connection
-            with self._buffer_lock:
-                self._snd_buffer[buffer_hash] = {
-                    "pgn": pgn.value,
-                    "priority": priority,
-                    "message_size": message_size,
-                    "num_packages": num_packets,
-                    "data": data,
-                    "state": self.SendBufferState.WAITING_CTS,
-                    "deadline": time.monotonic() + self.Timeout.T3,
-                    "src_address": src_address,
-                    "dest_address": dest_address,
-                    "next_packet_to_send": 0,
-                    "next_wait_on_cts": 0,
-                }
+            self._snd_buffer[buffer_hash] = {
+                "pgn": pgn.value,
+                "priority": priority,
+                "message_size": message_size,
+                "num_packages": num_packets,
+                "data": data,
+                "state": self.SendBufferState.WAITING_CTS,
+                "deadline": time.monotonic() + self.Timeout.T3,
+                "src_address": src_address,
+                "dest_address": dest_address,
+                "next_packet_to_send": 0,
+                "next_wait_on_cts": 0,
+            }
 
     def send_pgn(self, data_page, pdu_format, pdu_specific, priority, src_address, data, time_limit, frame_format, dest_address=None):
         pgn = ParameterGroupNumber(data_page, pdu_format, pdu_specific)
@@ -173,11 +198,15 @@ class J1939_21:
             mid = MessageId(priority=priority, parameter_group_number=pgn.value, source_address=src_address)
             self.__send_message(mid.can_id, True, data)
         else:
+            max_message_size = self.TP_MAX_MESSAGE_SIZE if dest_address == ParameterGroupNumber.Address.GLOBAL else ISO11783_ETP.MAX_MESSAGE_SIZE
+            if len(data) > max_message_size:
+                logger.error("message of %d bytes to 0x%02X rejected, the limit is %d", len(data), dest_address, max_message_size)
+                return False
             # init sequence
             # known limitation: only one BAM can be sent in parallel to a destination node
             buffer_hash = self._buffer_hash(src_address, dest_address)
             with self._buffer_lock:
-                if buffer_hash in self._snd_buffer or buffer_hash in self._snd_que:
+                if self._is_sending(buffer_hash) or buffer_hash in self._snd_que:
                     # There is already a sequence active for this pair, or
                     # older messages are waiting: queue up behind them
                     waiting = self._snd_que.setdefault(buffer_hash, deque())
@@ -191,11 +220,25 @@ class J1939_21:
                                     'data': data[:], # the caller may reuse its list
                                     'dest_address': dest_address})
                     return True
-            self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash)
+                self._put_multi_msg(data, dest_address, src_address, priority, pgn, buffer_hash)
             self.__job_thread_wakeup()
 
         return True
 
+
+    def drop_sessions(self, address):
+        """Forget every session and queued message in which ``address`` is the local end.
+
+        Nothing is sent, because the address is no longer ours to send from.
+
+        :param int address:
+            The source address that was released.
+        """
+        with self._buffer_lock:
+            self._snd_buffer = {key: buf for key, buf in self._snd_buffer.items() if buf['src_address'] != address}
+            self._rcv_buffer = {key: buf for key, buf in self._rcv_buffer.items() if buf['dest_address'] != address}
+            self._snd_que = {key: waiting for key, waiting in self._snd_que.items() if waiting[0]['src_address'] != address}
+            self.etp.drop_sessions(address)
 
     def _start_queued_messages(self):
         """Start the next waiting message of each connection that is free.
@@ -205,18 +248,12 @@ class J1939_21:
         :rtype: bool
         """
         with self._buffer_lock:
-            ready = [(key, waiting[0]) for key, waiting in self._snd_que.items() if key not in self._snd_buffer]
-
-        for key, message in ready:
-            try:
+            ready = [key for key in self._snd_que if not self._is_sending(key)]
+            for key in ready:
+                message = self._snd_que[key].popleft()
+                if not self._snd_que[key]:
+                    del self._snd_que[key]
                 self._put_multi_msg(**message)
-            finally:
-                # Only removed now, so that send_pgn() keeps queueing behind
-                # this message until its connection is marked as busy.
-                with self._buffer_lock:
-                    self._snd_que[key].popleft()
-                    if not self._snd_que[key]:
-                        del self._snd_que[key]
         return bool(ready)
 
     def async_job_thread(self, now):
@@ -258,12 +295,8 @@ class J1939_21:
                             while buf['next_packet_to_send'] < buf['num_packages']:
                                 package = buf['next_packet_to_send']
                                 offset = package * 7
-                                data = buf['data'][offset:]
-                                if len(data)>7:
-                                    data = data[:7]
-                                else:
-                                    while len(data)<7:
-                                        data.append(255)
+                                data = list(buf['data'][offset:offset + 7])
+                                data += [255] * (7 - len(data))
                                 data.insert(0, package+1)
 
                                 # modify the snd_buffer state in anticipation
@@ -293,12 +326,8 @@ class J1939_21:
                         elif buf['state'] == self.SendBufferState.SENDING_BM:
                             # send next broadcast message...
                             offset = buf['next_packet_to_send'] * 7
-                            data = buf['data'][offset:]
-                            if len(data)>7:
-                                data = data[:7]
-                            else:
-                                while len(data)<7:
-                                    data.append(255)
+                            data = list(buf['data'][offset:offset + 7])
+                            data += [255] * (7 - len(data))
                             data.insert(0, buf['next_packet_to_send']+1)
 
                             # modify the snd_buffer state in anticipation
@@ -323,6 +352,8 @@ class J1939_21:
                             logger.critical("unknown SendBufferState %d", buf['state'])
                             del self._snd_buffer[bufid]
 
+            next_wakeup = min(next_wakeup, self.etp.async_job_thread(now))
+
         if self._start_queued_messages():
             next_wakeup = now  # run again to schedule the started messages
 
@@ -345,6 +376,7 @@ class J1939_21:
         pgn = data[5] | (data[6] << 8) | (data[7] << 16)
 
         src_address = mid.source_address
+        send_acknowledged = False
 
         with self._buffer_lock:
             if control_byte == self.ConnectionMode.RTS:
@@ -352,7 +384,7 @@ class J1939_21:
                 num_packages = data[3]
                 max_num_packages = data[4] # Maximum number of segments that can be sent in response to one CTS.
                 buffer_hash = self._buffer_hash(src_address, dest_address)
-                if buffer_hash in self._rcv_buffer:
+                if buffer_hash in self._rcv_buffer or self.etp.has_receive_session(src_address, dest_address):
                     # according SAE J1939-21 we have to send an ABORT if an active
                     # transmission is already established
                     self.__send_tp_abort(dest_address, src_address, self.ConnectionAbortReason.BUSY, pgn)
@@ -387,8 +419,9 @@ class J1939_21:
                     return
                 if num_packages == 0:
                     # SAE J1939/21
-                    # receiver requests a pause
-                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.Th
+                    # receiver requests a pause: it repeats the hold every Th,
+                    # and the originator waits up to T4 for the next CTS
+                    self._snd_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T4
                     self.__job_thread_wakeup()
                     return
 
@@ -411,10 +444,7 @@ class J1939_21:
                 if buffer_hash not in self._snd_buffer:
                     self.__send_tp_abort(dest_address, src_address, self.ConnectionAbortReason.RESOURCES, pgn)
                     return
-                # TODO: should we inform the application about the successful transmission?
-                # Notify subscribers here to be used for the memory access server to know when to send operation complete
-                self.__notify_subscribers(mid.priority,pgn,mid.source_address,dest_address,timestamp,data)
-
+                send_acknowledged = True
                 self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                 self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
                 self.__job_thread_wakeup()
@@ -447,10 +477,16 @@ class J1939_21:
                 if buffer_hash in self._snd_buffer and self._snd_buffer[buffer_hash]['state'] == self.SendBufferState.WAITING_CTS:
                     self._snd_buffer[buffer_hash]['state'] = self.SendBufferState.TRANSMISSION_FINISHED
                     self._snd_buffer[buffer_hash]['deadline'] = time.monotonic()
+                    self.__job_thread_wakeup()
                 # TODO: any more abort responses?
                 pass
             else:
                 raise RuntimeError("Received TP.CM with unknown control_byte %d", control_byte)
+
+        if send_acknowledged:
+            # TODO: should we inform the application about the successful transmission?
+            # Notify subscribers here to be used for the memory access server to know when to send operation complete
+            self.__notify_subscribers(mid.priority, pgn, src_address, dest_address, timestamp, data)
 
     def _process_tp_dt(self, mid, dest_address, data, timestamp):
         sequence_number = data[0]
@@ -492,28 +528,16 @@ class J1939_21:
             self._rcv_buffer[buffer_hash]['data'].extend(data[1:])
             self._rcv_buffer[buffer_hash]['next_expected_packet'] += 1
 
-            # message is complete with sending an acknowledge
-            if len(self._rcv_buffer[buffer_hash]['data']) >= self._rcv_buffer[buffer_hash]['message_size']:
-                logger.info("finished RCV of PGN {} with size {}".format(self._rcv_buffer[buffer_hash]['pgn'], self._rcv_buffer[buffer_hash]['message_size']))
-                # shorten data to message_size
-                self._rcv_buffer[buffer_hash]['data'] = self._rcv_buffer[buffer_hash]['data'][:self._rcv_buffer[buffer_hash]['message_size']]
+            message_complete = len(self._rcv_buffer[buffer_hash]['data']) >= self._rcv_buffer[buffer_hash]['message_size']
+            if message_complete:
+                message = self._rcv_buffer.pop(buffer_hash)
+                logger.info("finished RCV of PGN {} with size {}".format(message['pgn'], message['message_size']))
                 # finished reassembly
                 if dest_address != ParameterGroupNumber.Address.GLOBAL:
-                    self.__send_tp_eom_ack(dest_address, src_address, self._rcv_buffer[buffer_hash]['message_size'], self._rcv_buffer[buffer_hash]['num_packages'], self._rcv_buffer[buffer_hash]['pgn'])
-                if self._rcv_buffer[buffer_hash]['pgn'] == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
-                    # route Commanded Address (J1939-81) to the registered CAs and
-                    # consume it (do not forward to generic subscribers, consistent
-                    # with ADDRESSCLAIM/REQUEST handling in notify())
-                    for ca in self._cas_snapshot():
-                        ca._process_commanded_address(src_address, self._rcv_buffer[buffer_hash]['data'], timestamp)
-                else:
-                    self.__notify_subscribers(mid.priority, self._rcv_buffer[buffer_hash]['pgn'], src_address, dest_address, timestamp, self._rcv_buffer[buffer_hash]['data'])
-                del self._rcv_buffer[buffer_hash]
-                self.__job_thread_wakeup()
-                return
+                    self.__send_tp_eom_ack(dest_address, src_address, message['message_size'], message['num_packages'], message['pgn'])
 
             # clear to send
-            if (dest_address != ParameterGroupNumber.Address.GLOBAL) and (sequence_number >= self._rcv_buffer[buffer_hash]['next_packet']):
+            elif (dest_address != ParameterGroupNumber.Address.GLOBAL) and (sequence_number >= self._rcv_buffer[buffer_hash]['next_packet']):
 
                 # send cts
                 number_of_packets_that_can_be_sent = min( self._rcv_buffer[buffer_hash]['num_packages_max_rec'], self._rcv_buffer[buffer_hash]['num_packages'] - self._rcv_buffer[buffer_hash]['next_packet'] )
@@ -525,11 +549,23 @@ class J1939_21:
                                                                    self._rcv_buffer[buffer_hash]['num_packages'])
 
                 self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T2
-                self.__job_thread_wakeup()
-                return
 
-            self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T1
+            else:
+                self._rcv_buffer[buffer_hash]['deadline'] = time.monotonic() + self.Timeout.T1
+
             self.__job_thread_wakeup()
+
+        if message_complete:
+            # shorten data to message_size
+            data = message['data'][:message['message_size']]
+            if message['pgn'] == ParameterGroupNumber.PGN.COMMANDED_ADDRESS:
+                # route Commanded Address (J1939-81) to the registered CAs and
+                # consume it (do not forward to generic subscribers, consistent
+                # with ADDRESSCLAIM/REQUEST handling in notify())
+                for ca in self._cas_snapshot():
+                    ca._process_commanded_address(src_address, data, timestamp)
+            else:
+                self.__notify_subscribers(mid.priority, message['pgn'], src_address, dest_address, timestamp, data)
 
     def __send_tp_dt(self, src_address, dest_address, data):
         pgn = ParameterGroupNumber(0, 235, dest_address)
@@ -636,6 +672,13 @@ class J1939_21:
         elif pgn_value == ParameterGroupNumber.PGN.DATATRANSFER:
             if owns_dest:
                 self._process_tp_dt(mid, dest_address, data, timestamp)
+        elif pgn_value in (ParameterGroupNumber.PGN.ETP_CM, ParameterGroupNumber.PGN.ETP_DT):
+            if owns_dest:
+                process = self.etp.process_cm if pgn_value == ParameterGroupNumber.PGN.ETP_CM else self.etp.process_dt
+                with self._buffer_lock:
+                    message = process(mid, dest_address, data, timestamp)
+                if message is not None:
+                    self.__notify_subscribers(*message)
         else:
             # simple single-frame peer-to-peer PDU1: passive delivery only.
             # _notify_subscribers honors wildcard/callable/exact subscribers, so a
